@@ -150,6 +150,10 @@ class DoclingServeSettings(BaseSettings):
     max_num_pages: int = sys.maxsize
     max_file_size: int = sys.maxsize
     max_sources_per_request: int = 3
+    # Largest page an uploaded PDF may have, in megapixels once rendered for OCR.
+    # The default sits just under Pillow's decompression-bomb limit, above which
+    # the OCR stage fails anyway after rendering the page. 0 disables the check.
+    max_pdf_page_megapixels: float = 178.0
 
     # Image export policy
     allowed_image_export_modes: Optional[list[str]] = None  # None = all modes allowed

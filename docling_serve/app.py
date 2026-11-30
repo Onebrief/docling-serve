@@ -128,6 +128,7 @@ from docling_serve.otel_instrumentation import (
     get_metrics_endpoint_content,
     setup_otel_instrumentation,
 )
+from docling_serve.page_size_guard import reject_oversized_pdf_pages
 from docling_serve.policy import (
     build_batch_request_model,
     build_service_policy,
@@ -640,6 +641,10 @@ def create_app():  # noqa: C901
             _log.info(
                 f"File {i}: name={name}, size={len(file_bytes)} bytes, "
                 f"md5={file_hash}, content_type={file.content_type}"
+            )
+
+            reject_oversized_pdf_pages(
+                name, file_bytes, docling_serve_settings.max_pdf_page_megapixels
             )
 
             file_sources.append(DocumentStream(name=name, stream=buf))
