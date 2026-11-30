@@ -8,7 +8,7 @@ import re
 import shutil
 import time
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Any, Optional
@@ -100,11 +100,13 @@ from docling_jobkit.connectors.errors import (
     TargetConnectorConfigError,
 )
 from docling_jobkit.datamodel.chunking import ChunkingExportOptions
+from docling_jobkit.datamodel.result import DoclingTaskResult
 from docling_jobkit.datamodel.stored_outcome import (
     StoredFailureOutcome,
     StoredSuccessOutcome,
 )
 from docling_jobkit.datamodel.task import Task, TaskSource
+from docling_jobkit.datamodel.task_meta import TaskStatus
 from docling_jobkit.orchestrators.base_orchestrator import (
     BaseOrchestrator,
     ProgressInvalid,
@@ -122,6 +124,7 @@ from docling_serve.helper_functions import (
     create_upload_file,
     parse_callback_item,
 )
+from docling_serve.idle_unload import IdleModelUnloader
 from docling_serve.logging_config import setup_logging
 from docling_serve.orchestrator_factory import get_async_orchestrator
 from docling_serve.otel_instrumentation import (
@@ -136,6 +139,7 @@ from docling_serve.policy import (
     normalize_request,
     resolve_default_target,
     validate_batch_convert_request,
+    validate_callbacks,
     validate_chunk_request,
     validate_convert_options,
     validate_convert_request,
@@ -220,6 +224,11 @@ async def lifespan(app: FastAPI):
 
     install_debug_hang(docling_serve_settings.debug_hang_sources_matching)
     orchestrator = get_async_orchestrator()
+    if (
+        docling_serve_settings.idle_unload_seconds > 0
+        and docling_serve_settings.eng_kind != AsyncEngine.LOCAL
+    ):
+        raise ValueError("idle_unload_seconds requires the local engine.")
     notifier = WebsocketNotifier(orchestrator)
     orchestrator.bind_notifier(notifier)
 
@@ -233,6 +242,18 @@ async def lifespan(app: FastAPI):
         converter.initialize_pipeline(InputFormat.PDF)
 
     _models_ready.set()
+
+    unloader = None
+    idle_task = None
+    if docling_serve_settings.idle_unload_seconds > 0:
+        from docling_jobkit.orchestrators.local.orchestrator import LocalOrchestrator
+
+        if not isinstance(orchestrator, LocalOrchestrator):
+            raise ValueError("idle_unload_seconds requires the local engine.")
+        unloader = IdleModelUnloader(
+            orchestrator, docling_serve_settings.idle_unload_seconds
+        )
+        idle_task = asyncio.create_task(unloader.run())
 
     # Start the background queue processor. If a supervised loop (RQ/Ray pub/sub
     # listener, Local workers) ever crashes, the done-callback flags the pod
@@ -258,32 +279,41 @@ async def lifespan(app: FastAPI):
             )
         )
 
-    yield
-
-    # Cancel the background queue processor on shutdown
-    queue_task.cancel()
-    if reaper_task:
-        reaper_task.cancel()
-    if watchdog_task:
-        watchdog_task.cancel()
     try:
-        await queue_task
-    except asyncio.CancelledError:
-        _log.info("Queue processor cancelled.")
-    if reaper_task:
-        try:
-            await reaper_task
-        except asyncio.CancelledError:
-            _log.info("Zombie reaper cancelled.")
-    if watchdog_task:
-        try:
-            await watchdog_task
-        except asyncio.CancelledError:
-            _log.info("Stuck-task watchdog cancelled.")
+        yield
+    finally:
+        # A cancelled to_thread worker can finish queue accounting before its
+        # executor thread exits. Disable cleanup before cancelling any workers.
+        if unloader is not None and idle_task is not None:
+            unloader.stop()
+            idle_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await idle_task
 
-    # Remove scratch directory in case it was a tempfile
-    if docling_serve_settings.scratch_path is not None:
-        shutil.rmtree(scratch_dir, ignore_errors=True)
+        # Cancel the background queue processor on shutdown
+        queue_task.cancel()
+        if reaper_task:
+            reaper_task.cancel()
+        if watchdog_task:
+            watchdog_task.cancel()
+        try:
+            await queue_task
+        except asyncio.CancelledError:
+            _log.info("Queue processor cancelled.")
+        if reaper_task:
+            try:
+                await reaper_task
+            except asyncio.CancelledError:
+                _log.info("Zombie reaper cancelled.")
+        if watchdog_task:
+            try:
+                await watchdog_task
+            except asyncio.CancelledError:
+                _log.info("Stuck-task watchdog cancelled.")
+
+        # Remove scratch directory in case it was a tempfile
+        if docling_serve_settings.scratch_path is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
 ##################################
@@ -395,6 +425,11 @@ def create_app():  # noqa: C901
         if docling_serve_settings.eng_kind == AsyncEngine.RQ
         else None
     )
+    rq_queue_names = (
+        docling_serve_settings.eng_rq_queue_names
+        if docling_serve_settings.eng_kind == AsyncEngine.RQ
+        else None
+    )
 
     # Get Ray redis_manager if using Ray engine
     ray_redis_manager = None
@@ -413,6 +448,7 @@ def create_app():  # noqa: C901
         enable_prometheus=docling_serve_settings.otel_enable_prometheus,
         enable_otlp_metrics=docling_serve_settings.otel_enable_otlp_metrics,
         redis_url=redis_url,
+        rq_queue_names=rq_queue_names,
         metrics_port=docling_serve_settings.metrics_port,
         ray_redis_manager=ray_redis_manager,
         ray_metrics_refresh_interval=docling_serve_settings.eng_ray_tenant_metrics_refresh_interval,
@@ -743,6 +779,29 @@ def create_app():  # noqa: C901
             if elapsed_time > docling_serve_settings.max_sync_wait:
                 return False
 
+    async def _sync_task_result(
+        orchestrator: BaseOrchestrator, task_id: str
+    ) -> DoclingTaskResult:
+        outcome = await orchestrator.task_outcome(task_id=task_id)
+        if isinstance(outcome, StoredFailureOutcome):
+            raise HTTPException(status_code=500, detail=outcome.failure.message)
+        if isinstance(outcome, StoredSuccessOutcome):
+            return outcome.result
+        if outcome is not None:
+            return outcome
+        task = await orchestrator.task_status(task_id=task_id)
+        if task.task_status == TaskStatus.FAILURE:
+            detail = (
+                task.failure.message
+                if task.failure is not None
+                else (task.error_message or "The conversion task failed.")
+            )
+            raise HTTPException(status_code=500, detail=detail)
+        raise HTTPException(
+            status_code=404,
+            detail="Task result not found. Please wait for a completion status.",
+        )
+
     def _prepare_convert_request(
         request: ConvertSourcesRequest,
     ) -> ConvertSourcesRequest:
@@ -973,12 +1032,9 @@ def create_app():  # noqa: C901
                 detail=f"Conversion is taking too long. The maximum wait time is configure as DOCLING_SERVE_MAX_SYNC_WAIT={docling_serve_settings.max_sync_wait}.",
             )
 
-        task_result = await orchestrator.task_result(task_id=task.task_id)
-        if task_result is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Task result not found. Please wait for a completion status.",
-            )
+        task_result = await _sync_task_result(
+            orchestrator=orchestrator, task_id=task.task_id
+        )
         response = await prepare_response(
             task_id=task.task_id,
             task_result=task_result,
@@ -1036,6 +1092,7 @@ def create_app():  # noqa: C901
         _log.info(f"[TENANT_ID] process_file endpoint received tenant_id='{tenant_id}'")
         target = _resolve_file_target(target_type)
         callbacks = [parse_callback_item(v) for v in callbacks_raw]
+        validate_callbacks(callbacks, service_policy)
         task = await _enqueue_file(
             task_type=TaskType.CONVERT,
             orchestrator=orchestrator,
@@ -1059,12 +1116,9 @@ def create_app():  # noqa: C901
                 detail=f"Conversion is taking too long. The maximum wait time is configure as DOCLING_SERVE_MAX_SYNC_WAIT={docling_serve_settings.max_sync_wait}.",
             )
 
-        task_result = await orchestrator.task_result(task_id=task.task_id)
-        if task_result is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Task result not found. Please wait for a completion status.",
-            )
+        task_result = await _sync_task_result(
+            orchestrator=orchestrator, task_id=task.task_id
+        )
         response = await prepare_response(
             task_id=task.task_id,
             task_result=task_result,
@@ -1200,6 +1254,7 @@ def create_app():  # noqa: C901
         )
         target = _resolve_file_target(target_type)
         callbacks = [parse_callback_item(v) for v in callbacks_raw]
+        validate_callbacks(callbacks, service_policy)
         task = await _enqueue_file(
             task_type=TaskType.CONVERT,
             orchestrator=orchestrator,
@@ -1393,12 +1448,9 @@ def create_app():  # noqa: C901
                     detail=f"Conversion is taking too long. The maximum wait time is configure as DOCLING_SERVE_MAX_SYNC_WAIT={docling_serve_settings.max_sync_wait}.",
                 )
 
-            task_result = await orchestrator.task_result(task_id=task.task_id)
-            if task_result is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Task result not found. Please wait for a completion status.",
-                )
+            task_result = await _sync_task_result(
+                orchestrator=orchestrator, task_id=task.task_id
+            )
             response = await prepare_response(
                 task_id=task.task_id,
                 task_result=task_result,
@@ -1493,12 +1545,9 @@ def create_app():  # noqa: C901
                     detail=f"Conversion is taking too long. The maximum wait time is configure as DOCLING_SERVE_MAX_SYNC_WAIT={docling_serve_settings.max_sync_wait}.",
                 )
 
-            task_result = await orchestrator.task_result(task_id=task.task_id)
-            if task_result is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Task result not found. Please wait for a completion status.",
-                )
+            task_result = await _sync_task_result(
+                orchestrator=orchestrator, task_id=task.task_id
+            )
             response = await prepare_response(
                 task_id=task.task_id,
                 task_result=task_result,

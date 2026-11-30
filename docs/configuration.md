@@ -21,7 +21,7 @@ The following table shows the options which are propagated directly to the
 | `--host` | `UVICORN_HOST` | `0.0.0.0` for `run`, `localhost` for `dev` | THe host to serve on. |
 | `--port` | `UVICORN_PORT` | `5001` | The port to serve on. |
 | `--reload` | `UVICORN_RELOAD` | `false` for `run`, `true` for `dev` | Enable auto-reload of the server when (code) files change. |
-| `--workers` | `UVICORN_WORKERS` | `1` | Use multiple worker processes. |
+| `--workers` | `UVICORN_WORKERS` | `1` | Use multiple worker processes. With the local engine, tasks are per worker, so async task requests may return 404: use 1 worker or the RQ engine. |
 | `--root-path` | `UVICORN_ROOT_PATH` | `""` | The root path is used to tell your app that it is being served to the outside world with some |
 | `--proxy-headers` | `UVICORN_PROXY_HEADERS` | `true` | Enable/Disable X-Forwarded-Proto, X-Forwarded-For, X-Forwarded-Port to populate remote address info. |
 | `--timeout-keep-alive` | `UVICORN_TIMEOUT_KEEP_ALIVE` | `60` | Timeout for the server response. |
@@ -37,7 +37,7 @@ THe following table describes the options to configure the Docling Serve app.
 | -----------|-----|---------|-------------|
 | `-v, --verbose` | `DOCLING_SERVE_LOG_LEVEL` | `WARNING` | Set the verbosity level. CLI: `-v` for INFO, `-vv` for DEBUG. ENV: `WARNING`, `INFO`, or `DEBUG` (case-insensitive). CLI flag takes precedence over ENV. |
 |  | `DOCLING_SERVE_LOG_FORMAT` | `text` | Log output format. Options: `text` (colored console logs) or `json` (structured JSON logs). JSON format is recommended for production deployments and log aggregation systems. |
-|  | `DOCLING_SERVE_LOG_HEADER_PREFIX` | `X-Docling-Log-` | Prefix for HTTP request headers that should be propagated to logs. Headers matching this prefix (case-insensitive) will be extracted and included as structured fields in all logs during the request lifecycle. Example: `X-Docling-Log-RequestID` becomes `RequestID` in logs. |
+|  | `DOCLING_SERVE_LOG_HEADER_PREFIX` | `X-Docling-Log-` | Prefix for HTTP request headers that should be propagated to logs. Headers matching this prefix (case-insensitive) will be extracted and included as structured fields in all logs during the request lifecycle. Example: `X-Docling-Log-RequestID` becomes `RequestID` in logs. An empty value disables header propagation. `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie` and `X-Api-Key` are never propagated. |
 | `--artifacts-path` | `DOCLING_SERVE_ARTIFACTS_PATH` | unset | If set to a valid directory, the model weights will be loaded from this path |
 |  | `DOCLING_SERVE_STATIC_PATH` | unset | If set to a valid directory, the static assets for the docs and UI will be loaded from this path |
 |  | `DOCLING_SERVE_SCRATCH_PATH` |  | If set, this directory will be used as scratch workspace, e.g. storing the results before they get requested. If unset, a temporary created is created for this purpose. |
@@ -72,11 +72,16 @@ THe following table describes the options to configure the Docling Serve app.
 |  | `DOCLING_SERVE_MAX_NUM_PAGES` |  | The maximum number of pages for a document to be processed. |
 |  | `DOCLING_SERVE_MAX_FILE_SIZE` |  | The maximum file size for a document to be processed. |
 |  | `DOCLING_SERVE_MAX_PDF_PAGE_MEGAPIXELS` | `178` | Uploaded PDFs with a page that would render above this many megapixels for OCR (page area in points × 9) are refused with a 422 before conversion. The default is just under Pillow's decompression-bomb limit, past which OCR fails after rendering the page. `0` disables the check. Applies to file uploads only, not to URL or storage sources. |
+|  | `DOCLING_SERVE_ENABLE_CALLBACKS` | `true` | Accept `callbacks` in conversion and chunking requests. Callbacks make the server send HTTP requests to URLs chosen by the client; set to `false` if you do not use them. Requests that include callbacks are then rejected with 422. See [SECURITY.md](../.github/SECURITY.md#threat-model). |
+|  | `DOCLING_SERVE_MAX_CALLBACKS_PER_REQUEST` | `5` | The maximum number of callbacks a single request may register. Requests with more are rejected with 422. |
 |  | `DOCLING_SERVE_ALLOWED_SOURCE_TYPES` | `null` (built-in API sources) | List of allowed batch source kinds. Accepts a JSON array or comma-separated string. Registered plugin sources require explicit inclusion; `local_path` is never available remotely. |
 |  | `DOCLING_SERVE_ALLOWED_TARGET_TYPES` | `null` (built-in API targets) | List of allowed target kinds. Accepts a JSON array or comma-separated string. Registered plugin targets require explicit inclusion and artifact result mode; `local_path` is never available remotely. |
+|  | `DOCLING_SERVE_DEFAULT_PIPELINE` | `standard` | Pipeline used for PDF and image inputs when a request does not set `pipeline`. `DOCLING_SERVE_LOAD_MODELS_AT_BOOT` warms up this pipeline. Must be one of `DOCLING_SERVE_ALLOWED_PIPELINES`, otherwise the server does not start. |
+|  | `DOCLING_SERVE_ALLOWED_PIPELINES` | `null` (all supported pipelines) | List of pipelines a request may select with `pipeline`. Accepts a JSON array or comma-separated string of the supported pipelines, `standard` and `vlm`. Other values are rejected with a 422. Only PDF and image inputs are affected; office and HTML formats always use the simple pipeline. For example, allow only the VLM pipeline with `DOCLING_SERVE_ALLOWED_PIPELINES=vlm` and `DOCLING_SERVE_DEFAULT_PIPELINE=vlm`. |
 |  | `DOCLING_SERVE_SYNC_POLL_INTERVAL` | `2` | Number of seconds to sleep between polling the task status in the sync endpoints. |
 |  | `DOCLING_SERVE_MAX_SYNC_WAIT` | `120` | Max number of seconds a synchronous endpoint is waiting for the task completion. |
 |  | `DOCLING_SERVE_LOAD_MODELS_AT_BOOT` | `True` | If enabled, the models for the default options will be loaded at boot. |
+|  | `DOCLING_SERVE_IDLE_UNLOAD_SECONDS` | `0` | Seconds without unfinished local jobs before releasing converter and allocator caches. `0` disables cleanup; positive values require the local engine. |
 |  | `DOCLING_SERVE_OPTIONS_CACHE_SIZE` | `2` | How many DocumentConveter objects (including their loaded models) to keep in the cache. |
 |  | `DOCLING_SERVE_QUEUE_MAX_SIZE` | | Size of the pages queue. Potentially so many pages opened at the same time. |
 |  | `DOCLING_SERVE_OCR_BATCH_SIZE` | | Batch size for the OCR stage. |
@@ -339,6 +344,18 @@ With `DOCLING_SERVE_ENABLE_UI=true` the server hosts a small web app at `/ui` fo
 - The UI requests page images (`include_page_images`) and the `referenced` image mode by default, so the `.dclx` archive contains the page and picture images the viewer displays.
 - With presigned URLs, downloads are plain links, but in-browser previews fetch the files from object storage. Allow the UI origin in the bucket CORS rules (`GET` with any header) for previews to work; otherwise the UI falls back to download buttons.
 
+### Idle model unloading
+
+Set `DOCLING_SERVE_IDLE_UNLOAD_SECONDS=300` (or `idle_unload_seconds: 300` in the config file) to release cached models after five idle minutes. The default `0` disables this feature. The timeout must be finite and nonnegative; positive values require the local engine because RQ and Ray models live in separate workers.
+
+The timer starts after boot warm-up and resets when the last queued or running job finishes. Health probes and result polling do not reset it. Cleanup waits for all jobs, clears converter and chunker caches once per idle period, and logs RSS before and after. The next job loads its models normally; readiness stays available and downloaded model files are kept.
+
+Cleanup collects Python cycles, releases already initialized PyTorch device caches, and asks the active allocator to return unused pages (mimalloc, glibc or macOS, where supported). RSS reduction depends on the allocator and platform, including mimalloc's thread-owned heaps. Live references, retained results, Python arenas and device contexts can keep memory resident; returning to the startup footprint is not guaranteed. Failed cleanup stages are logged and retried after another interval.
+
+Cleanup runs on the server's event loop, the same as `GET /v1/clear/converters`. With large heaps, requests and health probes may stall briefly while caches are released.
+
+To free memory as soon as the queue is empty, for example on a GPU shared with other processes, use a small timeout such as `0.1` or `0.5`. Cleanup still waits until no job is queued or running, so consecutive jobs in a batch keep their models loaded.
+
 ### Telemetry
 
 THe following table describes the telemetry options for the Docling Serve app. Some deployment examples are available in [examples/OTEL.md](../examples/OTEL.md).
@@ -352,3 +369,4 @@ ENV | Default | Description |
 | `DOCLING_SERVE_OTEL_SERVICE_NAME` | docling-serve | Service identification. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` |  | OTLP endpoint (for traces and optional metrics). |
 | `DOCLING_SERVE_METRICS_PORT` | `None` | Enable serving /metrics endpoint on a separate port. |
+

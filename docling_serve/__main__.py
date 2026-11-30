@@ -12,7 +12,7 @@ import uvicorn
 from rich.console import Console
 
 from docling_serve.rq_instrumentation import setup_rq_worker_metrics
-from docling_serve.settings import docling_serve_settings, uvicorn_settings
+from docling_serve.settings import AsyncEngine, docling_serve_settings, uvicorn_settings
 
 warnings.filterwarnings(action="ignore", category=UserWarning, module="pydantic|torch")
 warnings.filterwarnings(action="ignore", category=FutureWarning, module="easyocr")
@@ -99,9 +99,21 @@ def _run(
 
     console.print(f"Starting {server_type} server 🚀")
 
-    run_subprocess = (
+    multiple_workers = (
         uvicorn_settings.workers is not None and uvicorn_settings.workers > 1
-    ) or uvicorn_settings.reload
+    )
+    run_subprocess = multiple_workers or uvicorn_settings.reload
+
+    if (
+        multiple_workers
+        and not uvicorn_settings.reload  # uvicorn ignores workers when reloading
+        and docling_serve_settings.eng_kind == AsyncEngine.LOCAL
+    ):
+        logger.warning(
+            "Local engine with %d workers: tasks are per worker, so async task "
+            "requests may return 404. Use --workers 1, or the RQ engine to scale.",
+            uvicorn_settings.workers,
+        )
 
     run_ssl = (
         uvicorn_settings.ssl_certfile is not None
@@ -383,6 +395,7 @@ def rq_worker() -> Any:
     import tempfile
     from pathlib import Path
 
+    from docling.datamodel.pipeline_options import ProcessingPipeline
     from docling_jobkit.convert.manager import (
         DoclingConverterManagerConfig,
     )
@@ -423,6 +436,13 @@ def rq_worker() -> Any:
         layout_batch_size=docling_serve_settings.layout_batch_size,
         table_batch_size=docling_serve_settings.table_batch_size,
         batch_polling_interval_seconds=docling_serve_settings.batch_polling_interval_seconds,
+        # Pipeline Control
+        default_pipeline=ProcessingPipeline(docling_serve_settings.default_pipeline),
+        allowed_pipelines=(
+            [ProcessingPipeline(p) for p in docling_serve_settings.allowed_pipelines]
+            if docling_serve_settings.allowed_pipelines is not None
+            else None
+        ),
         # VLM Pipeline Control
         default_vlm_preset=docling_serve_settings.default_vlm_preset,
         allowed_vlm_presets=docling_serve_settings.allowed_vlm_presets,

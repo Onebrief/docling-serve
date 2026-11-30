@@ -130,6 +130,7 @@ class DoclingServeSettings(BaseSettings):
     single_use_results: bool = True
     load_models_at_boot: bool = True
     options_cache_size: int = 2
+    idle_unload_seconds: float = Field(default=0, ge=0, allow_inf_nan=False)
     enable_remote_services: bool = False
     allow_external_plugins: bool = False
     allow_custom_vlm_config: bool = False
@@ -143,6 +144,7 @@ class DoclingServeSettings(BaseSettings):
     show_version_info: bool = True
     enable_management_endpoints: bool = False
     debug_error_details: bool = False
+    enable_callbacks: bool = True
 
     api_key: str = ""
 
@@ -154,6 +156,7 @@ class DoclingServeSettings(BaseSettings):
     # The default sits just under Pillow's decompression-bomb limit, above which
     # the OCR stage fails anyway after rendering the page. 0 disables the check.
     max_pdf_page_megapixels: float = 178.0
+    max_callbacks_per_request: int = 5
 
     # Image export policy
     allowed_image_export_modes: Optional[list[str]] = None  # None = all modes allowed
@@ -419,6 +422,10 @@ class DoclingServeSettings(BaseSettings):
     allowed_source_types: Optional[list[str]] = None
     allowed_target_types: Optional[list[str]] = None
 
+    # Pipeline Control
+    default_pipeline: str = "standard"
+    allowed_pipelines: Optional[list[str]] = None
+
     @classmethod
     def settings_customise_sources(
         cls,
@@ -488,6 +495,7 @@ class DoclingServeSettings(BaseSettings):
         "allowed_chunking_presets",
         "allowed_source_types",
         "allowed_target_types",
+        "allowed_pipelines",
         "allowed_image_export_modes",
         mode="before",
     )
@@ -537,6 +545,9 @@ class DoclingServeSettings(BaseSettings):
 
     @model_validator(mode="after")
     def engine_settings(self) -> Self:
+        if self.idle_unload_seconds > 0 and self.eng_kind != AsyncEngine.LOCAL:
+            raise ValueError("idle_unload_seconds requires the local engine.")
+
         if self.eng_kind == AsyncEngine.RQ:
             if not self.eng_rq_redis_url:
                 raise ValueError("RQ Redis url is required when using the RQ engine.")
