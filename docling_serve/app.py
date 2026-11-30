@@ -246,8 +246,9 @@ async def lifespan(app: FastAPI):
     unloader = None
     idle_task = None
     if docling_serve_settings.idle_unload_seconds > 0:
-        from docling_jobkit.orchestrators.local.orchestrator import LocalOrchestrator
-
+        # No function-local import of LocalOrchestrator here (upstream has one):
+        # it would make the name local to lifespan() and unbound for the
+        # stuck-task watchdog below whenever idle unload is off.
         if not isinstance(orchestrator, LocalOrchestrator):
             raise ValueError("idle_unload_seconds requires the local engine.")
         unloader = IdleModelUnloader(
