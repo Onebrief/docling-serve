@@ -53,6 +53,8 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.57b0,<1.0.0",
     "opentelemetry-exporter-prometheus>=0.57b0",
     "prometheus-client>=0.21.0",
+    # Fork: page_size_guard reads PDF page boxes at upload.
+    "pypdf>=6.0.0",
 ]
 
 [project.optional-dependencies]
