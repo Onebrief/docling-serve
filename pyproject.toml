@@ -1,6 +1,6 @@
 [project]
 name = "docling-serve"
-version = "1.38.2"  # DO NOT EDIT, updated automatically
+version = "1.40.0"  # DO NOT EDIT, updated automatically
 description = "Running Docling as a service"
 license = {text = "MIT"}
 authors = [
@@ -33,10 +33,10 @@ classifiers = [
 ]
 requires-python = ">=3.11"  # pillow 13 (GHSA-8g5g-8vmr-9782 fix) needs 3.11; the image builds on 3.13
 dependencies = [
-    "docling-slim[standard,service-client,models-remote,format-opendocument]>=2.140.0,<3.0.0",
+    "docling-slim[standard,service-client,models-remote,format-opendocument]>=2.152.0,<3.0.0",
     "docling-core>=2.103.0",
     # Fork: only the rq extra; ray/vlm/azure/gcloud/gdrive are not used and bloat the image.
-    "docling-jobkit[rq]>=3.9.1,<4",
+    "docling-jobkit[rq]>=3.10.0,<4",
     "fastapi[standard]>=0.138.0,<1.0.0",
     "httpx~=0.28",
     "pydantic~=2.10",
@@ -53,6 +53,8 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi>=0.57b0,<1.0.0",
     "opentelemetry-exporter-prometheus>=0.57b0",
     "prometheus-client>=0.21.0",
+    # Fork: page_size_guard reads PDF page boxes at upload.
+    "pypdf>=6.0.0",
 ]
 
 [project.optional-dependencies]
@@ -94,6 +96,7 @@ dev = [
     "pytest-check>=2.8,<4.0.0",
     "pyyaml>=6.0",
     "python-semantic-release~=7.32",
+    "hypothesis>=6,<7",
 ]
 
 constraints  = [
