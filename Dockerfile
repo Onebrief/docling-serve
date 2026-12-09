@@ -30,8 +30,8 @@ ARG PYTHON_VERSION=${PYTHON_MAJOR}.${PYTHON_MINOR}.${PYTHON_PATCH}
 # by hand: `scripts/bump_base_image.sh <ver>` updates the version and both
 # digests together (and `--check` tells you if they are stale). The digests are
 # the multi-arch index digests, so one pin covers amd64 and arm64.
-ARG PYTHON_DEV_DIGEST=sha256:382179cf5a474d6d4f3524f1104cd38f7ba6f67a84429ba1bc9c11a6bc99d43c
-ARG PYTHON_RUNTIME_DIGEST=sha256:988a90594f265fd4431fb397de1c464db4158f7ecdb7aa837f95d82793b08922
+ARG PYTHON_DEV_DIGEST=sha256:71248cc0e067fa60c0bc557bfde03ad72ed5d7f01a351a50f5eb4d6e91a9f8ad
+ARG PYTHON_RUNTIME_DIGEST=sha256:6af857aaa2325cfd7d6e458f763ab231671ea58e3b7d3a515515427e2c55bfbc
 # The OpenCV wheel depends on the Python minor (cp313 ABI) and the apk
 # toolchain, not on the patch-level base rebuilds the two pins above track.
 # It builds from its own digest pin so a routine base bump leaves the ~40 min
