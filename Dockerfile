@@ -89,13 +89,18 @@ RUN /usr/bin/python -m uv venv /app/.venv
 # stage above), and pin cryptography + pillow + setuptools to CVE-patched versions. rapidocr
 # stays in as our OCR engine: ONNX-based, no cysignals, FIPS-safe.
 #
-# Arch split: amd64 uses CUDA (cu128 torch group + onnxruntime-gpu); arm64 is
+# Arch split: amd64 uses CUDA (cu126 torch group + onnxruntime-gpu); arm64 is
 # CPU-only because onnxruntime-gpu publishes no aarch64 wheels and the realistic
 # arm64 deploy targets (Graviton/Ampere) have no NVIDIA GPUs anyway.
 #
-# onnxruntime-gpu must be a CUDA 12 build: the amd64 torch track is cu128 (the
-# cu128 index tops out at torch 2.11, which we keep for T4/sm_75), so the venv
-# only carries libcublasLt.so.12 / libcudnn.so.9 from the nvidia-*-cu12 wheels.
+# amd64 tracks cu126, not cu128: PyTorch stopped publishing cu128 wheels after
+# torch 2.11 (2.14's wheel matrix is cu126/cu130/cu132), and 2.11 is affected by
+# CVE-2025-3000 (fixed in 2.13). cu126 is the remaining CUDA 12 track and its
+# x86_64 wheels still build sm_75 (T4, g4dn) and sm_86 (A10G, ml.g5) — though
+# not Blackwell (sm_100/120), which only the cu13x tracks carry.
+#
+# onnxruntime-gpu must be a CUDA 12 build: on the cu126 track the venv only
+# carries libcublasLt.so.12 / libcudnn.so.9 from the nvidia-*-cu12 wheels.
 # Since ORT 1.27 the default PyPI onnxruntime-gpu wheel is built for CUDA 13 and
 # its CUDA provider fails to dlopen (libcublasLt.so.13 missing), so RapidOCR
 # silently falls back to CPU (AI-1777). 1.26.x is the last PyPI release built
@@ -107,7 +112,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     if [ "$TARGETARCH" = "arm64" ]; then \
         TORCH_GROUP=cpu; ORT_SPEC="onnxruntime>=1.19.0,<1.29"; \
     else \
-        TORCH_GROUP=cu128; ORT_SPEC="onnxruntime-gpu>=1.26.0,<1.27"; \
+        TORCH_GROUP=cu126; ORT_SPEC="onnxruntime-gpu>=1.26.0,<1.27"; \
     fi \
     && /usr/bin/python -m uv sync --frozen --python /app/.venv/bin/python --group "$TORCH_GROUP" --no-group dev --no-group pypi --no-install-project \
     && /usr/bin/python -m uv pip uninstall --python /app/.venv/bin/python opencv-python opencv-python-headless \
@@ -216,7 +221,7 @@ RUN ["/app/.venv/bin/python", "-c", "import os, sys; sp='/app/.venv/lib/python%d
 # import runs natively per-arch on the build runner and catches import-time
 # segfaults like onnxruntime 1.29.0's on linux/arm64. On amd64 we also check
 # that ORT's CUDA provider library was built against the same CUDA major as the
-# cuBLAS the venv ships (nvidia-cublas-cu12 from torch cu128): a CUDA-13 wheel
+# cuBLAS the venv ships (nvidia-cublas-cu12 from torch cu126): a CUDA-13 wheel
 # needs libcublasLt.so.13, fails to dlopen at runtime and silently degrades
 # RapidOCR to CPU (AI-1777). We compare sonames rather than dlopen because the
 # provider also links libcuda.so.1 (NVIDIA driver), which the GPU-less build
